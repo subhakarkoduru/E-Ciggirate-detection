@@ -1,0 +1,218 @@
+from fastapi import FastAPI, WebSocket, HTTPException, UploadFile, File
+from fastapi.responses import FileResponse
+import cv2
+import numpy as np
+import os
+from starlette.websockets import WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+import base64
+import json
+import ultralytics
+from typing import List
+from ultralytics import YOLO
+from pydantic import BaseModel
+from typing import Optional
+from passlib.context import CryptContext
+import psycopg2
+from psycopg2 import sql
+import boto3
+from botocore.exceptions import NoCredentialsError, PartialCredentialsError
+
+# Password hashing context
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+# Database connection setup
+conn = psycopg2.connect(
+    dbname="logindb",
+    user="postgres",
+    password="123456",
+    host="localhost",
+    port="5432"
+)
+
+app = FastAPI()
+
+S3_BUCKET_NAME = "eciggirate-webserverbucket"  # Replace with your S3 bucket name
+S3_REGION = "us-east-2" 
+ALLOWED_EXTENSIONS = {"txt", "pdf", "png", "jpg", "jpeg", "gif"}              # Replace with your AWS region (e.g., "us-east-1")
+
+# Initialize S3 client (no credentials needed when using IAM role)
+s3_client = boto3.client('s3', region_name=S3_REGION)
+origins = [
+    "*",  # Client's origin
+]
+
+# Add middleware to allow cross-origin requests from your client.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,  # Allows all origins from the origins list.
+    allow_credentials=True,
+    allow_methods=["*"],    # Allows all methods.
+    allow_headers=["*"],    # Allows all headers.
+)
+
+certfile = 'localhost.pem'
+keyfile = 'localhost-key.pem'
+
+# Store connected clients
+connected_clients = set()
+
+#model = YOLO(f'best.pt')
+model = YOLO(f'8_wapes_best_model.pt')
+class_names = {
+    0: "Blume-E-Ciggirate",
+    1: "Diamond-E-Ciggirate",
+    2: "ELFBAR-E-Ciggirate",
+    3: "GEEK-E-Ciggirate",
+    4: "Golden-E-Ciggirate",
+    5: "Swift-E-Ciggirate",
+    6: "Vuse-E-Ciggirate"
+}
+
+# Models for the API
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class SignupRequest(BaseModel):
+    email: str
+    password: str
+    name: Optional[str] = None
+
+# Utility functions
+def verify_password(plain_password, hashed_password):
+    return pwd_context.verify(plain_password, hashed_password)
+
+def get_password_hash(password):
+    return pwd_context.hash(password)
+
+@app.websocket("/video")
+async def video_stream(websocket: WebSocket):
+    print('WebSocket is wating for the connection' )
+    await websocket.accept()
+    connected_clients.add(websocket)
+    print('WebSocket connection established:', websocket.client)
+
+    try:
+        while True:
+            message = await websocket.receive_bytes()  # Receive the WebSocket message as bytes
+            if message.startswith(b'\xff\xd8'):  # JPEG start marker
+                # This appears to be a valid JPEG image
+                frame = cv2.imdecode(np.frombuffer(message, np.uint8), cv2.IMREAD_COLOR)
+
+                results = model([frame])
+                for result in results:
+                    boxes = result.boxes  # Boxes object for bounding box outputs
+                if len(boxes)>0:
+                    boxxyn = boxes.xyxyn[0].tolist()  # Assuming this is the format you choose
+                    conf = float(boxes.conf[0])
+                    cls = int(boxes.cls[0])
+                    className = class_names.get(cls, "Unknown Class")
+
+                    if conf >= 0.80:
+                        print(boxes[0])
+                        print(className)
+                        box_data = {"boundingbox": boxxyn,
+                        "className":className}
+                        print(box_data)
+                        await websocket.send_text(json.dumps(box_data))
+                    else:
+                        await websocket.send_text("None")
+                else:
+                    await websocket.send_text("None")
+            else:
+                print('Received invalid image data: Not a JPEG image')
+                continue
+    except WebSocketDisconnect:
+        pass
+    finally:
+        connected_clients.remove(websocket)
+
+
+@app.get("/")
+async def get_root():
+    file_path = os.path.join(os.path.dirname(__file__), "index.html")
+    return FileResponse(file_path)
+
+
+@app.post("/login")
+async def login(request: LoginRequest):
+    cursor = conn.cursor()
+    cursor.execute(
+        sql.SQL("SELECT user_id, password_hash FROM users WHERE email = %s"),
+        [request.email]
+    )
+    user = cursor.fetchone()
+
+    if user and verify_password(request.password, user[1]):
+        return {"message": "Login successful", "user_id": user[0]}
+    else:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+
+@app.post("/signup")
+async def signup(request: SignupRequest):
+    cursor = conn.cursor()
+
+    # Hash the user's password before storing it
+    hashed_password = get_password_hash(request.password)
+
+    try:
+        cursor.execute(
+            sql.SQL("INSERT INTO users (name, email, password_hash) VALUES (%s, %s, %s) RETURNING user_id"),
+            [request.name, request.email, hashed_password]
+        )
+        user_id = cursor.fetchone()[0]
+        conn.commit()
+        return {"message": "Signup successful", "user_id": user_id}
+    except psycopg2.Error as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+
+# @app.post("/upload")
+# async def upload_files(files: List[UploadFile] = File(...)):
+#     upload_dir = "/home/cs/Downloads/imagesc"
+#     os.makedirs(upload_dir, exist_ok=True)
+
+#     for file in files:
+#         file_location = os.path.join(upload_dir, file.filename)
+#         with open(file_location, "wb+") as file_object:
+#             file_object.write(file.file.read())
+#         print(file_location)
+#     return {"info": f"{len(files)} file(s) uploaded successfully"}
+
+@app.post("/upload")
+def upload_files(files: List[UploadFile] = File(...)):
+    uploaded_files = []
+
+    for file in files:
+        # Validate file extension
+        extension = file.filename.split(".")[-1].lower()
+        if extension not in ALLOWED_EXTENSIONS:
+            raise HTTPException(status_code=400, detail=f"File type .{extension} is not allowed.")
+
+        try:
+            s3_client.upload_fileobj(
+                file.file,
+                S3_BUCKET_NAME,
+                file.filename
+            )
+            uploaded_files.append(file.filename)
+            print(f"File {file.filename} uploaded successfully to S3 bucket {S3_BUCKET_NAME}.")
+        except (NoCredentialsError, PartialCredentialsError):
+            raise HTTPException(status_code=400, detail="AWS credentials are missing or invalid.")
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to upload {file.filename}: {str(e)}")
+        finally:
+            file.file.close()  # Ensure the file is closed after upload
+
+    return {
+        "info": f"{len(uploaded_files)} file(s) uploaded successfully to S3.",
+        "uploaded_files": uploaded_files
+    }
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000, ssl_keyfile=keyfile, ssl_certfile=certfile, ws_ping_interval=25)
