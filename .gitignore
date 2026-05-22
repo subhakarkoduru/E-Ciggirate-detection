@@ -1,0 +1,23 @@
+# OS
+.DS_Store
+**/.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+venv/
+.venv/
+env/
+
+# Env / secrets
+.env
+*.pem
+
+# Logs
+*.log
+
+# IDE
+.vscode/
+.idea/

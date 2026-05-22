@@ -32,8 +32,8 @@ conn = psycopg2.connect(
 
 app = FastAPI()
 
-S3_BUCKET_NAME = "eciggirate-webserverbucket"  # Replace with your S3 bucket name
-S3_REGION = "us-east-2" 
+S3_BUCKET_NAME = "eciggirate-detection"  # Replace with your S3 bucket name
+S3_REGION = "us-east-1" 
 ALLOWED_EXTENSIONS = {"txt", "pdf", "png", "jpg", "jpeg", "gif"}              # Replace with your AWS region (e.g., "us-east-1")
 
 # Initialize S3 client (no credentials needed when using IAM role)
@@ -87,7 +87,7 @@ def verify_password(plain_password, hashed_password):
 def get_password_hash(password):
     return pwd_context.hash(password)
 
-@app.websocket("/video")
+@app.websocket("/api/video")
 async def video_stream(websocket: WebSocket):
     print('WebSocket is wating for the connection' )
     await websocket.accept()
@@ -215,4 +215,4 @@ def upload_files(files: List[UploadFile] = File(...)):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000, ssl_keyfile=keyfile, ssl_certfile=certfile, ws_ping_interval=25)
+    uvicorn.run(app, host="127.0.0.1", port=4000, ssl_keyfile=keyfile, ssl_certfile=certfile, ws_ping_interval=25)
