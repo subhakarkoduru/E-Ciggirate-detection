@@ -10,7 +10,9 @@ import json
 import ultralytics
 from typing import List
 from ultralytics import YOLO
-from pydantic import BaseModel
+from typing import List, Optional
+from pydantic import BaseModel, Field
+import logging
 from typing import Optional
 from passlib.context import CryptContext
 import psycopg2
@@ -38,6 +40,15 @@ ALLOWED_EXTENSIONS = {"txt", "pdf", "png", "jpg", "jpeg", "gif"}              # 
 
 # Initialize S3 client (no credentials needed when using IAM role)
 s3_client = boto3.client('s3', region_name=S3_REGION)
+# ---- Bedrock chatbot config ----
+BEDROCK_KB_ID = os.environ["BEDROCK_KB_ID"]
+BEDROCK_MODEL_ARN = os.environ["BEDROCK_MODEL_ARN"]
+BEDROCK_REGION = os.environ.get("BEDROCK_REGION", "us-east-1")
+
+bedrock_agent_runtime = boto3.client("bedrock-agent-runtime", region_name=BEDROCK_REGION)
+
+logger = logging.getLogger("chat")
+logging.basicConfig(level=logging.INFO)
 origins = [
     "*",  # Client's origin
 ]
@@ -79,6 +90,19 @@ class SignupRequest(BaseModel):
     email: str
     password: str
     name: Optional[str] = None
+
+class ChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=2000)
+    session_id: Optional[str] = None
+
+class Citation(BaseModel):
+    document_uri: Optional[str] = None
+    snippet: Optional[str] = None
+
+class ChatResponse(BaseModel):
+    answer: str
+    session_id: str
+    citations: List[Citation] = []
 
 # Utility functions
 def verify_password(plain_password, hashed_password):
@@ -212,6 +236,45 @@ def upload_files(files: List[UploadFile] = File(...)):
         "uploaded_files": uploaded_files
     }
 
+@app.post("/chat", response_model=ChatResponse)
+def chat(req: ChatRequest):
+    """RAG chatbot powered by Bedrock Knowledge Base."""
+    if not req.message.strip():
+        raise HTTPException(status_code=400, detail="Message cannot be empty")
+
+    kwargs = {
+        "input": {"text": req.message},
+        "retrieveAndGenerateConfiguration": {
+            "type": "KNOWLEDGE_BASE",
+            "knowledgeBaseConfiguration": {
+                "knowledgeBaseId": BEDROCK_KB_ID,
+                "modelArn": BEDROCK_MODEL_ARN,
+            },
+        },
+    }
+    if req.session_id:
+        kwargs["sessionId"] = req.session_id
+
+    try:
+        response = bedrock_agent_runtime.retrieve_and_generate(**kwargs)
+    except Exception:
+        logger.exception("Bedrock retrieve_and_generate failed")
+        raise HTTPException(status_code=502, detail="Chat service is temporarily unavailable")
+
+    # Flatten citations from Bedrock's nested structure
+    citations: List[Citation] = []
+    for cit in response.get("citations", []):
+        for ref in cit.get("retrievedReferences", []):
+            citations.append(Citation(
+                document_uri=ref.get("location", {}).get("s3Location", {}).get("uri"),
+                snippet=(ref.get("content", {}).get("text") or "")[:300],
+            ))
+
+    return ChatResponse(
+        answer=response["output"]["text"],
+        session_id=response["sessionId"],
+        citations=citations,
+    )
 
 if __name__ == "__main__":
     import uvicorn
