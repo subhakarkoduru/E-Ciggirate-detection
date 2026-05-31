@@ -98,6 +98,7 @@ class ChatRequest(BaseModel):
 class Citation(BaseModel):
     document_uri: Optional[str] = None
     snippet: Optional[str] = None
+    preview_url: Optional[str] = None
 
 class ChatResponse(BaseModel):
     answer: str
@@ -110,6 +111,22 @@ def verify_password(plain_password, hashed_password):
 
 def get_password_hash(password):
     return pwd_context.hash(password)
+    
+def presign_s3(s3_uri: str) -> Optional[str]:
+    if not s3_uri or not s3_uri.startswith("s3://"):
+        return None
+    bucket, _, key = s3_uri[5:].partition("/")
+    if not bucket or not key:
+        return None
+    try:
+        return s3_client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": bucket, "Key": key},
+            ExpiresIn=3600,
+        )
+    except Exception:
+        logger.exception("presign failed for %s", s3_uri)
+        return None
 
 @app.websocket("/api/video")
 async def video_stream(websocket: WebSocket):
@@ -303,6 +320,7 @@ Using the search results above, respond to this question with warmth and care, g
             citations.append(Citation(
                 document_uri=uri,
                 snippet=(r.get("content", {}).get("text") or "")[:300],
+                preview_url=presign_s3(uri),
             ))
     except Exception:
         logger.exception("Bedrock retrieve (citations) failed")
