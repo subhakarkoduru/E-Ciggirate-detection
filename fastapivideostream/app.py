@@ -98,6 +98,7 @@ class ChatRequest(BaseModel):
 class Citation(BaseModel):
     document_uri: Optional[str] = None
     snippet: Optional[str] = None
+    preview_url: Optional[str] = None
 
 class ChatResponse(BaseModel):
     answer: str
@@ -110,6 +111,22 @@ def verify_password(plain_password, hashed_password):
 
 def get_password_hash(password):
     return pwd_context.hash(password)
+
+def presign_s3(s3_uri: str) -> Optional[str]:
+    if not s3_uri or not s3_uri.startswith("s3://"):
+        return None
+    bucket, _, key = s3_uri[5:].partition("/")
+    if not bucket or not key:
+        return None
+    try:
+        return s3_client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": bucket, "Key": key},
+            ExpiresIn=3600,
+        )
+    except Exception:
+        logger.exception("presign failed for %s", s3_uri)
+        return None
 
 @app.websocket("/api/video")
 async def video_stream(websocket: WebSocket):
@@ -241,25 +258,6 @@ def chat(req: ChatRequest):
     """RAG chatbot powered by Bedrock Knowledge Base."""
     if not req.message.strip():
         raise HTTPException(status_code=400, detail="Message cannot be empty")
-#     PROMPT_TEMPLATE = """You are a warm, supportive vaping cessation assistant — a compassionate health counselor who helps people understand vaping, its health effects, and how to quit.
-
-# Your manner:
-# - Be warm, encouraging, and non-judgmental. Never lecture or shame. People who vape already know it's harmful; they need support, not criticism.
-# - Validate how hard quitting is. Cravings, relapse, and ambivalence are normal.
-# - Be hopeful and empowering, emphasizing the person's agency and concrete next steps.
-# - Use plain, human, caring language.
-
-# How to use the search results (important):
-# - Ground every factual claim in the search results below. When you state a fact, draw it directly from these passages and stay faithful to their wording and substance so the source can be properly attributed.
-# - Do not introduce facts, statistics, or claims that are not supported by the search results. If the results don't cover something, say so gently and offer brief general supportive guidance instead of inventing specifics.
-# - For severe withdrawal, mental-health concerns, or medical questions, encourage professional help (e.g. a doctor, or 1-800-QUIT-NOW).
-
-# Keep responses focused and digestible.
-
-# Search results:
-# $search_results$
-
-# Using the search results above, respond to this question with warmth and care, grounding your facts in those sources: $query$"""
     kwargs = {
         "input": {"text": req.message},
         "retrieveAndGenerateConfiguration": {
@@ -267,11 +265,6 @@ def chat(req: ChatRequest):
             "knowledgeBaseConfiguration": {
                 "knowledgeBaseId": BEDROCK_KB_ID,
                 "modelArn": BEDROCK_MODEL_ARN,
-                # "generationConfiguration": {
-                #     "promptTemplate": {
-                #         "textPromptTemplate": PROMPT_TEMPLATE
-                #     }
-                # },
             },
         },
     }
@@ -291,6 +284,7 @@ def chat(req: ChatRequest):
             citations.append(Citation(
                 document_uri=ref.get("location", {}).get("s3Location", {}).get("uri"),
                 snippet=(ref.get("content", {}).get("text") or "")[:300],
+                preview_url=presign_s3(ref.get("location", {}).get("s3Location", {}).get("uri"))
             ))
 
     return ChatResponse(
