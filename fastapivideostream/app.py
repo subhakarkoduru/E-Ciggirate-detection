@@ -20,6 +20,7 @@ from psycopg2 import sql
 from psycopg2 import pool as pg_pool
 import boto3
 from botocore.config import Config as BotoConfig
+from botocore.config import Config
 from botocore.exceptions import NoCredentialsError, PartialCredentialsError, ClientError
 from ultralytics import YOLO
 
@@ -153,7 +154,7 @@ S3_BUCKET_NAME = "eciggirate-detection"
 S3_REGION = "us-east-1"
 ALLOWED_EXTENSIONS = {"txt", "pdf", "png", "jpg", "jpeg", "gif"}
 
-s3_client = boto3.client("s3", region_name=S3_REGION)
+s3_client = boto3.client("s3", region_name=S3_REGION,config=Config(signature_version="s3v4"))
 
 # ---------------------------------------------------------------------------
 # Bedrock config WITH timeouts + retries (boto3 default is too long for a
