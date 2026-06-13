@@ -247,7 +247,7 @@ def presign_s3(s3_uri: Optional[str]) -> Optional[str]:
         return None
     try:
         return s3_client.generate_presigned_url(
-            "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=3600
+            "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=300
         )
     except Exception:
         logger.exception("presign failed for %s", s3_uri)
