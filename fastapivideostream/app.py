@@ -1,86 +1,187 @@
-from fastapi import FastAPI, WebSocket, HTTPException, UploadFile, File
+from fastapi import FastAPI, WebSocket, HTTPException, UploadFile, File, Request
 from fastapi.responses import FileResponse
 import cv2
 import numpy as np
 import os
+import json
+import logging
+import datetime
+from threading import Lock
+from collections import defaultdict
+from contextlib import contextmanager
+from typing import List, Optional
+
 from starlette.websockets import WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-import base64
-import json
-import ultralytics
-from typing import List
-from ultralytics import YOLO
-from typing import List, Optional
 from pydantic import BaseModel, Field
-import logging
-from typing import Optional
 from passlib.context import CryptContext
 import psycopg2
 from psycopg2 import sql
+from psycopg2 import pool as pg_pool
 import boto3
-from botocore.exceptions import NoCredentialsError, PartialCredentialsError
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import NoCredentialsError, PartialCredentialsError, ClientError
+from ultralytics import YOLO
 
-# Password hashing context
+# ---- rate limiting (slowapi) ----
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+logger = logging.getLogger("chat")
+logging.basicConfig(level=logging.INFO)
+
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
-# Database connection setup
-conn = psycopg2.connect(
+# ---------------------------------------------------------------------------
+# Database connection POOL (thread-safe; replaces single shared connection)
+# ---------------------------------------------------------------------------
+db_pool = pg_pool.ThreadedConnectionPool(
+    minconn=1,
+    maxconn=10,
     dbname="logindb",
     user="postgres",
-    password="123456",
+    password=os.environ.get("DB_PASSWORD", "123456"),  # move secret to env in prod
     host="localhost",
-    port="5432"
+    port="5432",
 )
 
+
+@contextmanager
+def get_db_cursor(commit: bool = False):
+    """Borrow a connection from the pool, yield a cursor, return it cleanly."""
+    conn = db_pool.getconn()
+    try:
+        cursor = conn.cursor()
+        yield cursor
+        if commit:
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        db_pool.putconn(conn)
+
+
+# ---------------------------------------------------------------------------
+# COST GUARDRAIL 1: global daily Bedrock call cap (hard ceiling across ALL users)
+# ---------------------------------------------------------------------------
+class DailyBudget:
+    """In-process daily counter. Resets at midnight (server local date).
+    Best-effort only: resets on process restart and is per-worker."""
+
+    def __init__(self, max_calls_per_day: int):
+        self.max = max_calls_per_day
+        self.count = 0
+        self.day = datetime.date.today()
+        self.lock = Lock()
+
+    def allow(self) -> bool:
+        with self.lock:
+            today = datetime.date.today()
+            if today != self.day:
+                self.day = today
+                self.count = 0
+            if self.count >= self.max:
+                return False
+            self.count += 1
+            return True
+
+
+bedrock_budget = DailyBudget(max_calls_per_day=200)  # tune to your tolerance
+
+# ---------------------------------------------------------------------------
+# COST GUARDRAIL 2: per-session daily message cap (stops one user spamming)
+# ---------------------------------------------------------------------------
+MAX_MSGS_PER_SESSION = 10
+_session_counts = defaultdict(int)
+_session_day = datetime.date.today()
+_session_lock = Lock()
+
+
+def allow_session(session_id: Optional[str]) -> bool:
+    """Returns True if this session is still under its daily message cap.
+    Unknown/None sessions (first message of a conversation) are always allowed."""
+    if not session_id:
+        return True
+    global _session_day
+    with _session_lock:
+        today = datetime.date.today()
+        if today != _session_day:
+            _session_day = today
+            _session_counts.clear()
+        if _session_counts[session_id] >= MAX_MSGS_PER_SESSION:
+            return False
+        _session_counts[session_id] += 1
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Rate limiter (per-IP frequency limiting)
+# ---------------------------------------------------------------------------
+limiter = Limiter(key_func=get_remote_address)
+
 app = FastAPI()
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-S3_BUCKET_NAME = "eciggirate-detection"  # Replace with your S3 bucket name
-S3_REGION = "us-east-1" 
-ALLOWED_EXTENSIONS = {"txt", "pdf", "png", "jpg", "jpeg", "gif"}              # Replace with your AWS region (e.g., "us-east-1")
+# ---------------------------------------------------------------------------
+# S3 config
+# ---------------------------------------------------------------------------
+S3_BUCKET_NAME = "eciggirate-detection"
+S3_REGION = "us-east-1"
+ALLOWED_EXTENSIONS = {"txt", "pdf", "png", "jpg", "jpeg", "gif"}
 
-# Initialize S3 client (no credentials needed when using IAM role)
-s3_client = boto3.client('s3', region_name=S3_REGION)
-# ---- Bedrock chatbot config ----
+s3_client = boto3.client("s3", region_name=S3_REGION)
+
+# ---------------------------------------------------------------------------
+# Bedrock config WITH timeouts + retries (boto3 default is too long for a
+# single-worker app shared with YOLO + WebSocket)
+# ---------------------------------------------------------------------------
 BEDROCK_KB_ID = os.environ["BEDROCK_KB_ID"]
 BEDROCK_MODEL_ARN = os.environ["BEDROCK_MODEL_ARN"]
 BEDROCK_REGION = os.environ.get("BEDROCK_REGION", "us-east-1")
 
-bedrock_agent_runtime = boto3.client("bedrock-agent-runtime", region_name=BEDROCK_REGION)
-
-logger = logging.getLogger("chat")
-logging.basicConfig(level=logging.INFO)
-origins = [
-    "*",  # Client's origin
-]
-
-# Add middleware to allow cross-origin requests from your client.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,  # Allows all origins from the origins list.
-    allow_credentials=True,
-    allow_methods=["*"],    # Allows all methods.
-    allow_headers=["*"],    # Allows all headers.
+boto_cfg = BotoConfig(
+    connect_timeout=5,
+    read_timeout=30,
+    retries={"max_attempts": 2, "mode": "standard"},
+)
+bedrock_agent_runtime = boto3.client(
+    "bedrock-agent-runtime", region_name=BEDROCK_REGION, config=boto_cfg
 )
 
-certfile = 'localhost.pem'
-keyfile = 'localhost-key.pem'
+# ---------------------------------------------------------------------------
+# CORS
+# ---------------------------------------------------------------------------
+origins = ["*"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-# Store connected clients
+certfile = "localhost.pem"
+keyfile = "localhost-key.pem"
+
 connected_clients = set()
-
-#model = YOLO(f'best.pt')
-model = YOLO(f'8_wapes_best_model.pt')
+model = YOLO("8_wapes_best_model.pt")
 class_names = {
-    0: "Blume-E-Ciggirate",
-    1: "Diamond-E-Ciggirate",
-    2: "ELFBAR-E-Ciggirate",
-    3: "GEEK-E-Ciggirate",
-    4: "Golden-E-Ciggirate",
-    5: "Swift-E-Ciggirate",
-    6: "Vuse-E-Ciggirate"
+    0: "Blume-E-Ciggirate", 1: "Diamond-E-Ciggirate", 2: "ELFBAR-E-Ciggirate",
+    3: "GEEK-E-Ciggirate", 4: "Golden-E-Ciggirate", 5: "Swift-E-Ciggirate",
+    6: "Vuse-E-Ciggirate",
 }
 
-# Models for the API
+
+# ---------------------------------------------------------------------------
+# Pydantic models
+# ---------------------------------------------------------------------------
 class LoginRequest(BaseModel):
     email: str
     password: str
@@ -91,28 +192,36 @@ class SignupRequest(BaseModel):
     password: str
     name: Optional[str] = None
 
+
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
     session_id: Optional[str] = None
+
 
 class Citation(BaseModel):
     document_uri: Optional[str] = None
     snippet: Optional[str] = None
     preview_url: Optional[str] = None
 
+
 class ChatResponse(BaseModel):
     answer: str
     session_id: str
     citations: List[Citation] = []
 
-# Utility functions
-def verify_password(plain_password, hashed_password):
-    return pwd_context.verify(plain_password, hashed_password)
+
+# ---------------------------------------------------------------------------
+# Utilities
+# ---------------------------------------------------------------------------
+def verify_password(plain, hashed):
+    return pwd_context.verify(plain, hashed)
+
 
 def get_password_hash(password):
     return pwd_context.hash(password)
 
-def presign_s3(s3_uri: str) -> Optional[str]:
+
+def presign_s3(s3_uri: Optional[str]) -> Optional[str]:
     if not s3_uri or not s3_uri.startswith("s3://"):
         return None
     bucket, _, key = s3_uri[5:].partition("/")
@@ -120,171 +229,201 @@ def presign_s3(s3_uri: str) -> Optional[str]:
         return None
     try:
         return s3_client.generate_presigned_url(
-            "get_object",
-            Params={"Bucket": bucket, "Key": key},
-            ExpiresIn=3600,
+            "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=3600
         )
     except Exception:
         logger.exception("presign failed for %s", s3_uri)
         return None
 
+
+# ---------------------------------------------------------------------------
+# WebSocket video stream (unchanged behaviour)
+# ---------------------------------------------------------------------------
 @app.websocket("/api/video")
 async def video_stream(websocket: WebSocket):
-    print('WebSocket is wating for the connection' )
     await websocket.accept()
     connected_clients.add(websocket)
-    print('WebSocket connection established:', websocket.client)
-
     try:
         while True:
-            message = await websocket.receive_bytes()  # Receive the WebSocket message as bytes
-            if message.startswith(b'\xff\xd8'):  # JPEG start marker
-                # This appears to be a valid JPEG image
+            message = await websocket.receive_bytes()
+            if message.startswith(b"\xff\xd8"):  # JPEG start marker
                 frame = cv2.imdecode(np.frombuffer(message, np.uint8), cv2.IMREAD_COLOR)
-
                 results = model([frame])
+                boxes = None
                 for result in results:
-                    boxes = result.boxes  # Boxes object for bounding box outputs
-                if len(boxes)>0:
-                    boxxyn = boxes.xyxyn[0].tolist()  # Assuming this is the format you choose
+                    boxes = result.boxes
+                if boxes is not None and len(boxes) > 0:
+                    boxxyn = boxes.xyxyn[0].tolist()
                     conf = float(boxes.conf[0])
                     cls = int(boxes.cls[0])
                     className = class_names.get(cls, "Unknown Class")
-
                     if conf >= 0.80:
-                        print(boxes[0])
-                        print(className)
-                        box_data = {"boundingbox": boxxyn,
-                        "className":className}
-                        print(box_data)
-                        await websocket.send_text(json.dumps(box_data))
+                        await websocket.send_text(json.dumps(
+                            {"boundingbox": boxxyn, "className": className}))
                     else:
                         await websocket.send_text("None")
                 else:
                     await websocket.send_text("None")
             else:
-                print('Received invalid image data: Not a JPEG image')
                 continue
     except WebSocketDisconnect:
         pass
     finally:
-        connected_clients.remove(websocket)
+        connected_clients.discard(websocket)
+
+
+# ---------------------------------------------------------------------------
+# Health check
+# ---------------------------------------------------------------------------
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
 
 
 @app.get("/")
 async def get_root():
-    file_path = os.path.join(os.path.dirname(__file__), "index.html")
-    return FileResponse(file_path)
+    return FileResponse(os.path.join(os.path.dirname(__file__), "index.html"))
 
 
+# ---------------------------------------------------------------------------
+# Auth
+# ---------------------------------------------------------------------------
 @app.post("/login")
-async def login(request: LoginRequest):
-    cursor = conn.cursor()
-    cursor.execute(
-        sql.SQL("SELECT user_id, password_hash FROM users WHERE email = %s"),
-        [request.email]
-    )
-    user = cursor.fetchone()
-
-    if user and verify_password(request.password, user[1]):
+@limiter.limit("10/minute")
+async def login(request: Request, body: LoginRequest):
+    with get_db_cursor() as cursor:
+        cursor.execute(
+            sql.SQL("SELECT user_id, password_hash FROM users WHERE email = %s"),
+            [body.email],
+        )
+        user = cursor.fetchone()
+    if user and verify_password(body.password, user[1]):
         return {"message": "Login successful", "user_id": user[0]}
-    else:
-        raise HTTPException(status_code=401, detail="Invalid credentials")
+    raise HTTPException(status_code=401, detail="Invalid credentials")
 
 
 @app.post("/signup")
-async def signup(request: SignupRequest):
-    cursor = conn.cursor()
-
-    # Hash the user's password before storing it
-    hashed_password = get_password_hash(request.password)
-
+@limiter.limit("5/minute")
+async def signup(request: Request, body: SignupRequest):
+    hashed = get_password_hash(body.password)
     try:
-        cursor.execute(
-            sql.SQL("INSERT INTO users (name, email, password_hash) VALUES (%s, %s, %s) RETURNING user_id"),
-            [request.name, request.email, hashed_password]
-        )
-        user_id = cursor.fetchone()[0]
-        conn.commit()
+        with get_db_cursor(commit=True) as cursor:
+            cursor.execute(
+                sql.SQL("INSERT INTO users (name, email, password_hash) "
+                        "VALUES (%s, %s, %s) RETURNING user_id"),
+                [body.name, body.email, hashed],
+            )
+            user_id = cursor.fetchone()[0]
         return {"message": "Signup successful", "user_id": user_id}
     except psycopg2.Error as e:
-        conn.rollback()
         raise HTTPException(status_code=400, detail=str(e))
 
-# @app.post("/upload")
-# async def upload_files(files: List[UploadFile] = File(...)):
-#     upload_dir = "/home/cs/Downloads/imagesc"
-#     os.makedirs(upload_dir, exist_ok=True)
 
-#     for file in files:
-#         file_location = os.path.join(upload_dir, file.filename)
-#         with open(file_location, "wb+") as file_object:
-#             file_object.write(file.file.read())
-#         print(file_location)
-#     return {"info": f"{len(files)} file(s) uploaded successfully"}
-
+# ---------------------------------------------------------------------------
+# Upload
+# ---------------------------------------------------------------------------
 @app.post("/upload")
-def upload_files(files: List[UploadFile] = File(...)):
+@limiter.limit("20/minute")
+def upload_files(request: Request, files: List[UploadFile] = File(...)):
     uploaded_files = []
-
     for file in files:
-        # Validate file extension
         extension = file.filename.split(".")[-1].lower()
         if extension not in ALLOWED_EXTENSIONS:
             raise HTTPException(status_code=400, detail=f"File type .{extension} is not allowed.")
-
         try:
-            s3_client.upload_fileobj(
-                file.file,
-                S3_BUCKET_NAME,
-                file.filename
-            )
+            s3_client.upload_fileobj(file.file, S3_BUCKET_NAME, file.filename)
             uploaded_files.append(file.filename)
-            print(f"File {file.filename} uploaded successfully to S3 bucket {S3_BUCKET_NAME}.")
         except (NoCredentialsError, PartialCredentialsError):
             raise HTTPException(status_code=400, detail="AWS credentials are missing or invalid.")
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Failed to upload {file.filename}: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"Failed to upload {file.filename}: {e}")
         finally:
-            file.file.close()  # Ensure the file is closed after upload
+            file.file.close()
+    return {"info": f"{len(uploaded_files)} file(s) uploaded successfully to S3.",
+            "uploaded_files": uploaded_files}
 
-    return {
-        "info": f"{len(uploaded_files)} file(s) uploaded successfully to S3.",
-        "uploaded_files": uploaded_files
-    }
 
-@app.post("/chat", response_model=ChatResponse)
-def chat(req: ChatRequest):
-    """RAG chatbot powered by Bedrock Knowledge Base."""
-    if not req.message.strip():
-        raise HTTPException(status_code=400, detail="Message cannot be empty")
+# ---------------------------------------------------------------------------
+# Chat (RAG via Bedrock Knowledge Base)
+# ---------------------------------------------------------------------------
+def _invoke_bedrock(message: str, session_id: Optional[str]):
     kwargs = {
-        "input": {"text": req.message},
+        "input": {"text": message},
         "retrieveAndGenerateConfiguration": {
             "type": "KNOWLEDGE_BASE",
             "knowledgeBaseConfiguration": {
                 "knowledgeBaseId": BEDROCK_KB_ID,
                 "modelArn": BEDROCK_MODEL_ARN,
+                # COST GUARDRAIL 3: cap output tokens (the expensive side)
+                "generationConfiguration": {
+                    "inferenceConfig": {
+                        "textInferenceConfig": {
+                            "maxTokens": 512,
+                            "temperature": 0.3,
+                        }
+                    }
+                },
             },
         },
     }
-    if req.session_id:
-        kwargs["sessionId"] = req.session_id
+    if session_id:
+        kwargs["sessionId"] = session_id
+    return bedrock_agent_runtime.retrieve_and_generate(**kwargs)
+
+
+@app.post("/chat", response_model=ChatResponse)
+@limiter.limit("15/minute")
+def chat(request: Request, req: ChatRequest):
+    if not req.message.strip():
+        raise HTTPException(status_code=400, detail="Message cannot be empty")
+
+    # COST GUARDRAIL 2: per-session message cap
+    if not allow_session(req.session_id):
+        raise HTTPException(
+            status_code=429,
+            detail="You've reached the message limit for this session. Please start a new chat.",
+        )
+
+    # COST GUARDRAIL 1: global daily call cap
+    if not bedrock_budget.allow():
+        raise HTTPException(
+            status_code=503,
+            detail="The assistant has reached today's usage limit. Please try again tomorrow.",
+        )
 
     try:
-        response = bedrock_agent_runtime.retrieve_and_generate(**kwargs)
+        response = _invoke_bedrock(req.message, req.session_id)
+    except ClientError as e:
+        code = e.response.get("Error", {}).get("Code", "")
+        # SESSION FIX: stale/invalid session -> retry once with a fresh session
+        if req.session_id and code in (
+            "ValidationException", "ResourceNotFoundException", "ConflictException"
+        ):
+            logger.warning("Stale/conflicting session %s (%s); retrying fresh",
+                           req.session_id, code)
+            try:
+                response = _invoke_bedrock(req.message, None)
+            except Exception:
+                logger.exception("Bedrock retry failed")
+                raise HTTPException(status_code=502,
+                                    detail="Chat service is temporarily unavailable")
+        else:
+            logger.exception("Bedrock retrieve_and_generate failed (%s)", code)
+            raise HTTPException(status_code=502,
+                                detail="Chat service is temporarily unavailable")
     except Exception:
         logger.exception("Bedrock retrieve_and_generate failed")
-        raise HTTPException(status_code=502, detail="Chat service is temporarily unavailable")
+        raise HTTPException(status_code=502,
+                            detail="Chat service is temporarily unavailable")
 
-    # Flatten citations from Bedrock's nested structure
     citations: List[Citation] = []
     for cit in response.get("citations", []):
         for ref in cit.get("retrievedReferences", []):
+            uri = ref.get("location", {}).get("s3Location", {}).get("uri")
             citations.append(Citation(
-                document_uri=ref.get("location", {}).get("s3Location", {}).get("uri"),
+                document_uri=uri,
                 snippet=(ref.get("content", {}).get("text") or "")[:300],
-                preview_url=presign_s3(ref.get("location", {}).get("s3Location", {}).get("uri"))
+                preview_url=presign_s3(uri),
             ))
 
     return ChatResponse(
@@ -293,6 +432,8 @@ def chat(req: ChatRequest):
         citations=citations,
     )
 
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=4000, ssl_keyfile=keyfile, ssl_certfile=certfile, ws_ping_interval=25)
+    uvicorn.run(app, host="127.0.0.1", port=4000,
+                ssl_keyfile=keyfile, ssl_certfile=certfile, ws_ping_interval=25)
