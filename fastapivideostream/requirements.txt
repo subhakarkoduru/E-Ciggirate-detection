@@ -5,6 +5,7 @@ pydantic==2.11.3
 pydantic_core==2.33.1
 python-multipart==0.0.20
 websockets==15.0.1
+slowapi=0.1.10
 
 # CV / ML
 opencv-python==4.11.0.86
