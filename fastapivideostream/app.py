@@ -92,12 +92,12 @@ class DailyBudget:
             return True
 
 
-bedrock_budget = DailyBudget(max_calls_per_day=200)  # tune to your tolerance
+bedrock_budget = DailyBudget(max_calls_per_day=200)  # hard ceiling ~ $8/day on Sonnet
 
 # ---------------------------------------------------------------------------
 # COST GUARDRAIL 2: per-session daily message cap (stops one user spamming)
 # ---------------------------------------------------------------------------
-MAX_MSGS_PER_SESSION = 10
+MAX_MSGS_PER_SESSION = 50
 _session_counts = defaultdict(int)
 _session_day = datetime.date.today()
 _session_lock = Lock()
@@ -122,8 +122,25 @@ def allow_session(session_id: Optional[str]) -> bool:
 
 # ---------------------------------------------------------------------------
 # Rate limiter (per-IP frequency limiting)
+#
+# Behind nginx, request.client.host is always 127.0.0.1, so we read the real
+# client IP from X-Forwarded-For. Only trust the header when the request
+# actually arrived via local nginx; otherwise fall back to the socket IP.
 # ---------------------------------------------------------------------------
-limiter = Limiter(key_func=get_remote_address)
+TRUSTED_PROXIES = {"127.0.0.1", "::1"}
+
+
+def client_ip_key(request: Request) -> str:
+    peer = request.client.host if request.client else None
+    if peer in TRUSTED_PROXIES:
+        xff = request.headers.get("x-forwarded-for")
+        if xff:
+            # first entry is the original client; nginx appends downstream hops
+            return xff.split(",")[0].strip()
+    return get_remote_address(request)
+
+
+limiter = Limiter(key_func=client_ip_key)
 
 app = FastAPI()
 app.state.limiter = limiter
@@ -371,6 +388,23 @@ def _invoke_bedrock(message: str, session_id: Optional[str]):
     return bedrock_agent_runtime.retrieve_and_generate(**kwargs)
 
 
+# Phrases the model emits on a spurious low-confidence refusal. Kept short and
+# matched only against SHORT answers, so a real answer that happens to contain
+# one of these words is not falsely treated as a refusal.
+REFUSAL_MARKERS = (
+    "unable to assist",
+    "sorry, i am unable",
+    "i cannot help",
+    "i can't help",
+    "i'm unable to help",
+)
+
+
+def _looks_like_refusal(text: str) -> bool:
+    t = (text or "").strip().lower()
+    return len(t) < 200 and any(m in t for m in REFUSAL_MARKERS)
+
+
 @app.post("/chat", response_model=ChatResponse)
 @limiter.limit("15/minute")
 def chat(request: Request, req: ChatRequest):
@@ -416,6 +450,20 @@ def chat(request: Request, req: ChatRequest):
         raise HTTPException(status_code=502,
                             detail="Chat service is temporarily unavailable")
 
+    # SPURIOUS REFUSAL FIX: the model sometimes returns a short refusal on one
+    # pass and a real answer on the next (the "send it twice and it works"
+    # behaviour). Retry once automatically so the user never has to resend.
+    answer_text = response["output"]["text"]
+    if _looks_like_refusal(answer_text):
+        logger.warning("Spurious refusal detected; retrying once. session=%s",
+                       req.session_id)
+        try:
+            retry_session = response.get("sessionId") or req.session_id
+            response = _invoke_bedrock(req.message, retry_session)
+            answer_text = response["output"]["text"]
+        except Exception:
+            logger.exception("Refusal-retry failed; returning original response")
+
     citations: List[Citation] = []
     for cit in response.get("citations", []):
         for ref in cit.get("retrievedReferences", []):
@@ -427,7 +475,7 @@ def chat(request: Request, req: ChatRequest):
             ))
 
     return ChatResponse(
-        answer=response["output"]["text"],
+        answer=answer_text,
         session_id=response["sessionId"],
         citations=citations,
     )
