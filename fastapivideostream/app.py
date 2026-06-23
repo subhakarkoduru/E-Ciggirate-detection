@@ -19,6 +19,9 @@ import psycopg2
 from psycopg2 import sql
 import boto3
 from botocore.exceptions import NoCredentialsError, PartialCredentialsError
+from fastapi import FastAPI, WebSocket, HTTPException, UploadFile, File, Response, Request, Depends
+from jose import jwt, JWTError
+from datetime import datetime, timedelta, timezone
 
 # Password hashing context
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -37,6 +40,9 @@ app = FastAPI()
 S3_BUCKET_NAME = "eciggirate-detection"  # Replace with your S3 bucket name
 S3_REGION = "us-east-1" 
 ALLOWED_EXTENSIONS = {"txt", "pdf", "png", "jpg", "jpeg", "gif"}              # Replace with your AWS region (e.g., "us-east-1")
+JWT_SECRET = os.environ["JWT_SECRET"]   # set a long random env var
+JWT_ALGO = "HS256"
+JWT_EXPIRE_HOURS = 24
 
 # Initialize S3 client (no credentials needed when using IAM role)
 s3_client = boto3.client('s3', region_name=S3_REGION)
@@ -112,6 +118,23 @@ def verify_password(plain_password, hashed_password):
 def get_password_hash(password):
     return pwd_context.hash(password)
 
+def create_token(user_id: int) -> str:
+    payload = {
+        "sub": str(user_id),
+        "exp": datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRE_HOURS),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGO)
+
+def require_auth(request: Request) -> int:
+    token = request.cookies.get("token")
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
+        return int(payload["sub"])
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+
 def presign_s3(s3_uri: str) -> Optional[str]:
     if not s3_uri or not s3_uri.startswith("s3://"):
         return None
@@ -178,7 +201,7 @@ async def get_root():
 
 
 @app.post("/login")
-async def login(request: LoginRequest):
+async def login(request: LoginRequest, response: Response):
     cursor = conn.cursor()
     cursor.execute(
         sql.SQL("SELECT user_id, password_hash FROM users WHERE email = %s"),
@@ -187,10 +210,24 @@ async def login(request: LoginRequest):
     user = cursor.fetchone()
 
     if user and verify_password(request.password, user[1]):
+        token = create_token(user[0])
+        response.set_cookie(
+            key="token",
+            value=token,
+            httponly=True,
+            secure=True,          # you serve HTTPS via localhost.pem
+            samesite="lax",
+            max_age=JWT_EXPIRE_HOURS * 3600,
+            path="/",
+        )
         return {"message": "Login successful", "user_id": user[0]}
     else:
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
+@app.post("/logout")
+async def logout(response: Response):
+    response.delete_cookie("token", path="/")
+    return {"message": "Logged out"}
 
 @app.post("/signup")
 async def signup(request: SignupRequest):
@@ -224,7 +261,7 @@ async def signup(request: SignupRequest):
 #     return {"info": f"{len(files)} file(s) uploaded successfully"}
 
 @app.post("/upload")
-def upload_files(files: List[UploadFile] = File(...)):
+def upload_files(files: List[UploadFile] = File(...),user_id: int = Depends(require_auth)):
     uploaded_files = []
 
     for file in files:
@@ -254,7 +291,7 @@ def upload_files(files: List[UploadFile] = File(...)):
     }
 
 @app.post("/chat", response_model=ChatResponse)
-def chat(req: ChatRequest):
+def chat(req: ChatRequest,user_id: int = Depends(require_auth)):
     """RAG chatbot powered by Bedrock Knowledge Base."""
     if not req.message.strip():
         raise HTTPException(status_code=400, detail="Message cannot be empty")

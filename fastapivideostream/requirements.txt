@@ -5,6 +5,8 @@ pydantic==2.11.3
 pydantic_core==2.33.1
 python-multipart==0.0.20
 websockets==15.0.1
+python-jose==3.5.0
+cryptography==41.0.2
 
 # CV / ML
 opencv-python==4.11.0.86
