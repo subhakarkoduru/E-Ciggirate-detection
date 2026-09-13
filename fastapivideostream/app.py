@@ -21,7 +21,7 @@ import boto3
 from botocore.exceptions import NoCredentialsError, PartialCredentialsError
 from fastapi import FastAPI, WebSocket, HTTPException, UploadFile, File, Response, Request, Depends
 from jose import jwt, JWTError
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 
 # Password hashing context
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -111,6 +111,40 @@ class ChatResponse(BaseModel):
     session_id: str
     citations: List[Citation] = []
 
+# --- Quit-support tools (quit plan + craving tracker) ---
+class QuitPlanRequest(BaseModel):
+    quit_date: str  # ISO date, e.g. "2026-09-13"
+    baseline_per_day: float = Field(ge=0, le=200)
+    cost_per_unit: float = Field(ge=0, le=500)
+
+class QuitPlanResponse(BaseModel):
+    has_plan: bool
+    quit_date: Optional[str] = None
+    baseline_per_day: Optional[float] = None
+    cost_per_unit: Optional[float] = None
+    days_quit: Optional[int] = None
+    estimated_avoided: Optional[float] = None
+    estimated_saved: Optional[float] = None
+
+class CravingLogRequest(BaseModel):
+    trigger_label: Optional[str] = Field(default=None, max_length=100)
+    intensity: Optional[int] = Field(default=None, ge=1, le=5)
+    location: Optional[str] = Field(default=None, max_length=100)
+    sos_used: bool = False
+
+class CravingLogEntry(BaseModel):
+    id: int
+    trigger_label: Optional[str] = None
+    intensity: Optional[int] = None
+    location: Optional[str] = None
+    sos_used: bool
+    created_at: str
+
+class CravingListResponse(BaseModel):
+    entries: List[CravingLogEntry]
+    total_count: int
+    top_trigger: Optional[str] = None
+
 # Utility functions
 def verify_password(plain_password, hashed_password):
     return pwd_context.verify(plain_password, hashed_password)
@@ -150,6 +184,44 @@ def presign_s3(s3_uri: str) -> Optional[str]:
     except Exception:
         logger.exception("presign failed for %s", s3_uri)
         return None
+
+def init_quit_tools_tables():
+    """Additive-only setup for the quit plan / craving tracker feature.
+    Uses IF NOT EXISTS everywhere so it's safe to run on every startup and
+    never touches existing tables (users, etc.)."""
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS quit_plans (
+                user_id INTEGER PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+                quit_date DATE NOT NULL,
+                baseline_per_day NUMERIC(6,2) NOT NULL DEFAULT 0,
+                cost_per_unit NUMERIC(8,2) NOT NULL DEFAULT 0,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS craving_logs (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                trigger_label TEXT,
+                intensity SMALLINT CHECK (intensity BETWEEN 1 AND 5),
+                location TEXT,
+                sos_used BOOLEAN NOT NULL DEFAULT false,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_craving_logs_user_created
+            ON craving_logs (user_id, created_at DESC)
+        """)
+        conn.commit()
+    except psycopg2.Error:
+        conn.rollback()
+        logger.exception("Failed to initialize quit-tools tables")
+
+init_quit_tools_tables()
 
 @app.websocket("/api/video")
 async def video_stream(websocket: WebSocket):
@@ -328,6 +400,144 @@ def chat(req: ChatRequest,user_id: int = Depends(require_auth)):
         answer=response["output"]["text"],
         session_id=response["sessionId"],
         citations=citations,
+    )
+
+def _compute_quit_plan_response(user_id: int) -> QuitPlanResponse:
+    cursor = conn.cursor()
+    cursor.execute(
+        sql.SQL("SELECT quit_date, baseline_per_day, cost_per_unit FROM quit_plans WHERE user_id = %s"),
+        [user_id],
+    )
+    row = cursor.fetchone()
+    if not row:
+        return QuitPlanResponse(has_plan=False)
+
+    quit_date_val, baseline_per_day, cost_per_unit = row
+    days_quit = max(0, (date.today() - quit_date_val).days)
+    baseline_per_day = float(baseline_per_day)
+    cost_per_unit = float(cost_per_unit)
+    estimated_avoided = round(baseline_per_day * days_quit, 2)
+    estimated_saved = round(estimated_avoided * cost_per_unit, 2)
+
+    return QuitPlanResponse(
+        has_plan=True,
+        quit_date=quit_date_val.isoformat(),
+        baseline_per_day=baseline_per_day,
+        cost_per_unit=cost_per_unit,
+        days_quit=days_quit,
+        estimated_avoided=estimated_avoided,
+        estimated_saved=estimated_saved,
+    )
+
+@app.get("/quit-plan", response_model=QuitPlanResponse)
+def get_quit_plan(user_id: int = Depends(require_auth)):
+    return _compute_quit_plan_response(user_id)
+
+@app.post("/quit-plan", response_model=QuitPlanResponse)
+def save_quit_plan(req: QuitPlanRequest, user_id: int = Depends(require_auth)):
+    try:
+        quit_date_val = date.fromisoformat(req.quit_date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="quit_date must be an ISO date (YYYY-MM-DD)")
+
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            sql.SQL("""
+                INSERT INTO quit_plans (user_id, quit_date, baseline_per_day, cost_per_unit, updated_at)
+                VALUES (%s, %s, %s, %s, now())
+                ON CONFLICT (user_id) DO UPDATE
+                SET quit_date = EXCLUDED.quit_date,
+                    baseline_per_day = EXCLUDED.baseline_per_day,
+                    cost_per_unit = EXCLUDED.cost_per_unit,
+                    updated_at = now()
+            """),
+            [user_id, quit_date_val, req.baseline_per_day, req.cost_per_unit],
+        )
+        conn.commit()
+    except psycopg2.Error as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+
+    return _compute_quit_plan_response(user_id)
+
+@app.get("/cravings", response_model=CravingListResponse)
+def list_cravings(user_id: int = Depends(require_auth), limit: int = 20):
+    limit = max(1, min(limit, 100))
+    cursor = conn.cursor()
+
+    cursor.execute(
+        sql.SQL("""
+            SELECT id, trigger_label, intensity, location, sos_used, created_at
+            FROM craving_logs
+            WHERE user_id = %s
+            ORDER BY created_at DESC
+            LIMIT %s
+        """),
+        [user_id, limit],
+    )
+    entries = [
+        CravingLogEntry(
+            id=r[0],
+            trigger_label=r[1],
+            intensity=r[2],
+            location=r[3],
+            sos_used=r[4],
+            created_at=r[5].isoformat(),
+        )
+        for r in cursor.fetchall()
+    ]
+
+    cursor.execute(
+        sql.SQL("SELECT COUNT(*) FROM craving_logs WHERE user_id = %s"),
+        [user_id],
+    )
+    total_count = cursor.fetchone()[0]
+
+    cursor.execute(
+        sql.SQL("""
+            SELECT trigger_label, COUNT(*) AS c
+            FROM craving_logs
+            WHERE user_id = %s AND trigger_label IS NOT NULL
+            GROUP BY trigger_label
+            ORDER BY c DESC
+            LIMIT 1
+        """),
+        [user_id],
+    )
+    top = cursor.fetchone()
+
+    return CravingListResponse(
+        entries=entries,
+        total_count=total_count,
+        top_trigger=top[0] if top else None,
+    )
+
+@app.post("/cravings", response_model=CravingLogEntry)
+def log_craving(req: CravingLogRequest, user_id: int = Depends(require_auth)):
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            sql.SQL("""
+                INSERT INTO craving_logs (user_id, trigger_label, intensity, location, sos_used)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING id, trigger_label, intensity, location, sos_used, created_at
+            """),
+            [user_id, req.trigger_label, req.intensity, req.location, req.sos_used],
+        )
+        row = cursor.fetchone()
+        conn.commit()
+    except psycopg2.Error as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+
+    return CravingLogEntry(
+        id=row[0],
+        trigger_label=row[1],
+        intensity=row[2],
+        location=row[3],
+        sos_used=row[4],
+        created_at=row[5].isoformat(),
     )
 
 if __name__ == "__main__":
